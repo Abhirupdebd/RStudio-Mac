@@ -1,0 +1,2030 @@
+---
+title: 'DASC507 Assignment 2: Data Analysis'
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+  word_document:
+    toc: true
+    toc_depth: '3'
+---
+
+# Overview
+
+This R Markdown file contains the full analysis for both questions in DASC507 Assignment 2.
+
+- **Question 1** analyses the heart disease dataset using logistic regression.
+- **Question 2** analyses the nurses stress dataset using multilevel modelling.
+
+
+
+# Question 1: Heart Disease Classification
+
+This section analyses the `heart.dat` dataset using descriptive statistics, visualisations, logistic regression, model diagnostics, ROC/AUC evaluation, calibration assessment, cross-validation, and LASSO logistic regression.
+
+The main outcome is heart disease status, where the original coding is:
+
+- `1` = absence of heart disease
+- `2` = presence of heart disease
+
+For the analysis, this is recoded as:
+
+- `0` = no heart disease
+- `1` = heart disease
+
+---
+
+```{r}
+install.packages("usethis")
+library(usethis)
+use_git_config(
+  user.name = "Abhirup Deb", 
+  user.email = "abhirupdebd@gmail.com"
+)
+```
+```{r}
+create_github_token()
+```
+```{r}
+git remote add origin https://github.com/Abhirupdebd/RStudio-Mac.git
+git branch -M main
+git push -u origin main
+```
+```{r}
+File → New Project → New Directory → New Project
+```
+
+
+
+# Setup
+
+This  clears the R environment, loads the required packages, and sets a random seed so that the results can be reproduced. Package installation is not run inside the analysis file because installing packages during knitting can reduce reproducibility.
+
+```{r}
+# Clear R environment
+rm(list = ls())
+
+# Required packages
+packages <- c(
+  "tidyverse",
+  "purrr",
+  "pROC",
+  "glmnet",
+  "car",
+  "broom",
+  "lme4",
+  "lmerTest",
+  "performance",
+  "broom.mixed",
+  "lattice"
+)
+
+# Load packages without installing during analysis
+missing_packages <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+
+if(length(missing_packages) > 0){
+  stop(
+    paste(
+      "Please install these packages before knitting:",
+      paste(missing_packages, collapse = ", ")
+    )
+  )
+}
+
+invisible(lapply(packages, library, character.only = TRUE))
+
+# Set seed so results are reproducible
+set.seed(123)
+
+# Check current working directory
+getwd()
+```
+
+---
+
+# Load the heart disease dataset
+
+This  loads the `heart.dat` file and assigns meaningful variable names based on the dataset description. The structure, summary statistics, and dimensions are then checked to confirm that the data has loaded correctly.
+
+```{r}
+# Load heart dataset with an encoding fallback for reproducibility
+heart <- tryCatch(
+  read.table("heart.dat", header = FALSE, fileEncoding = "latin1"),
+  error = function(e){
+    read.table("heart.dat", header = FALSE, fileEncoding = "UTF-8")
+  }
+)
+
+# Add variable names based on the data description
+names(heart) <- c(
+  "age",
+  "sex",
+  "chest_pain",
+  "resting_bp",
+  "cholesterol",
+  "fasting_bs",
+  "rest_ecg",
+  "max_hr",
+  "exercise_angina",
+  "oldpeak",
+  "slope_st",
+  "num_vessels",
+  "thal",
+  "disease_raw"
+)
+
+# Check structure
+str(heart)
+summary(heart)
+dim(heart)
+```
+
+---
+
+# Recode outcome and categorical variables
+
+This  converts the original disease variable into a binary outcome suitable for logistic regression. It also converts categorical predictors into factor variables so that R treats them as categories rather than continuous numbers.
+
+```{r }
+# Recode outcome:
+# Original: 1 = absence, 2 = presence
+# New: 0 = no heart disease, 1 = heart disease
+heart$heart_disease <- ifelse(heart$disease_raw == 2, 1, 0)
+
+# Create labelled outcome for plots
+heart$heart_status <- factor(
+  heart$heart_disease,
+  levels = c(0, 1),
+  labels = c("No heart disease", "Heart disease")
+)
+
+# Convert categorical variables to factors
+heart$sex <- factor(
+  heart$sex,
+  levels = c(0, 1),
+  labels = c("Female", "Male")
+)
+
+heart$chest_pain <- factor(heart$chest_pain)
+
+heart$fasting_bs <- factor(
+  heart$fasting_bs,
+  levels = c(0, 1),
+  labels = c("No", "Yes")
+)
+
+heart$rest_ecg <- factor(heart$rest_ecg)
+
+heart$exercise_angina <- factor(
+  heart$exercise_angina,
+  levels = c(0, 1),
+  labels = c("No", "Yes")
+)
+
+heart$slope_st <- factor(heart$slope_st)
+
+heart$thal <- factor(
+  heart$thal,
+  levels = c(3, 6, 7),
+  labels = c("Normal", "Fixed defect", "Reversible defect")
+)
+
+# Check final structure
+str(heart)
+```
+
+---
+
+# Outcome summary
+
+ Calculates the number and percentage of patients with and without heart disease. This is useful for understanding whether the dataset is balanced or imbalanced.
+
+```{r}
+# Number and percentage with/without heart disease
+outcome_table <- heart %>%
+  count(heart_status) %>%
+  mutate(percent = round(100 * n / sum(n), 1))
+
+outcome_table
+
+
+```
+
+---
+
+# Continuous descriptive statistics
+
+ Summarises the continuous predictors by heart disease status. For each continuous variable, it calculates the mean, standard deviation, median, minimum, and maximum.
+
+```{r}
+continuous_vars <- c(
+  "age",
+  "resting_bp",
+  "cholesterol",
+  "max_hr",
+  "oldpeak",
+  "num_vessels"
+)
+
+# Clinical labels for figures
+continuous_labels <- c(
+  age = "Age (years)",
+  resting_bp = "Resting BP (mmHg)",
+  cholesterol = "Cholesterol (mg/dL)",
+  max_hr = "Maximum HR (bpm)",
+  oldpeak = "ST depression (oldpeak)",
+  num_vessels = "Number of major vessels"
+)
+
+heart_continuous_summary <- heart %>%
+  group_by(heart_status) %>%
+  summarise(
+    across(
+      all_of(continuous_vars),
+      list(
+        mean = ~ round(mean(.), 2),
+        sd = ~ round(sd(.), 2),
+        median = ~ round(median(.), 2),
+        min = ~ round(min(.), 2),
+        max = ~ round(max(.), 2)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  )
+
+heart_continuous_summary
+```
+
+---
+
+
+
+
+
+---
+
+# Categorical descriptive statistics
+
+ Summarises the categorical predictors by heart disease status. It counts how many patients fall into each category and calculates the percentage within each outcome group.
+
+```{r }
+categorical_vars <- c(
+  "sex",
+  "chest_pain",
+  "fasting_bs",
+  "rest_ecg",
+  "exercise_angina",
+  "slope_st",
+  "thal"
+)
+
+# Clinical labels for categorical figure facets
+categorical_labels <- c(
+  sex = "Sex",
+  chest_pain = "Chest pain type",
+  fasting_bs = "Fasting blood sugar",
+  rest_ecg = "Resting ECG",
+  exercise_angina = "Exercise-induced angina",
+  slope_st = "ST slope",
+  thal = "Thalassaemia result"
+)
+
+# Function to create count and percentage tables
+cat_summary_function <- function(varname){
+  heart %>%
+    count(heart_status, .data[[varname]]) %>%
+    group_by(heart_status) %>%
+    mutate(percent = round(100 * n / sum(n), 1)) %>%
+    mutate(variable = varname) %>%
+    rename(category = all_of(varname)) %>%
+    select(variable, heart_status, category, n, percent)
+}
+
+heart_categorical_summary <- map_dfr(categorical_vars, cat_summary_function)
+
+heart_categorical_summary
+
+
+```
+
+---
+
+# Figure 1: Boxplots of continuous predictors
+
+ Reshapes the continuous variables into a long format and creates boxplots. The boxplots compare the distribution of each continuous predictor between patients with and without heart disease.
+
+```{r}
+heart_long_cont <- heart %>%
+  select(heart_status, all_of(continuous_vars)) %>%
+  pivot_longer(
+    cols = all_of(continuous_vars),
+    names_to = "variable",
+    values_to = "value"
+  )
+
+fig1 <- ggplot(
+  heart_long_cont,
+  aes(x = heart_status, y = value)
+) +
+  geom_boxplot() +
+  facet_wrap(
+    ~ variable,
+    scales = "free_y",
+    labeller = labeller(variable = continuous_labels)
+  ) +
+  labs(
+    title = "Distribution of continuous predictors by heart disease status",
+    x = "Heart disease status",
+    y = "Value"
+  ) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+fig1
+
+
+```
+
+---
+
+
+
+
+
+---
+
+# Figure 2: Categorical predictor bar plots
+
+ The categorical predictors into a long format and creates proportional bar plots. These show how heart disease status varies across different categories.
+
+```{r}
+heart_long_cat <- heart %>%
+  select(heart_status, all_of(categorical_vars)) %>%
+  mutate(across(-heart_status, as.character)) %>%
+  pivot_longer(
+    cols = all_of(categorical_vars),
+    names_to = "variable",
+    values_to = "category"
+  )
+
+fig2 <- ggplot(
+  heart_long_cat,
+  aes(x = category, fill = heart_status)
+) +
+  geom_bar(position = "fill") +
+  facet_wrap(
+    ~ variable,
+    scales = "free_x",
+    labeller = labeller(variable = categorical_labels)
+  ) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Proportion of heart disease status across categorical predictors",
+    x = "Category",
+    y = "Proportion",
+    fill = "Heart status"
+  ) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+fig2
+
+
+```
+
+---
+
+
+
+
+---
+
+# Main logistic regression model
+
+This  fits the main multivariable logistic regression model. Logistic regression is appropriate because the outcome is binary: heart disease or no heart disease.
+
+```{r}
+heart_formula <- heart_disease ~ age + sex + chest_pain + resting_bp +
+  cholesterol + fasting_bs + rest_ecg + max_hr + exercise_angina +
+  oldpeak + slope_st + num_vessels + thal
+
+heart_model <- glm(
+  heart_formula,
+  data = heart,
+  family = binomial(link = "logit")
+)
+
+summary(heart_model)
+```
+
+---
+
+# Odds ratios and 95% confidence intervals
+
+ Converts the logistic regression coefficients into odds ratios. Odds ratios are easier to interpret than log-odds coefficients.
+
+```{r}
+heart_or_table <- broom::tidy(heart_model) %>%
+  mutate(
+    OR = exp(estimate),
+    CI_lower = exp(estimate - 1.96 * std.error),
+    CI_upper = exp(estimate + 1.96 * std.error),
+    p_value = p.value
+  ) %>%
+  select(term, estimate, std.error, OR, CI_lower, CI_upper, p_value) %>%
+  mutate(
+    across(where(is.numeric), ~ round(., 3))
+  )
+
+heart_or_table
+```
+
+---
+
+
+
+
+---
+
+# Multicollinearity check
+
+
+ Checks for multicollinearity using variance inflation factors. For categorical predictors, `car::vif()` reports GVIF. Very large values may suggest that predictors are highly correlated with each other.
+
+```{r}
+# For models with categorical predictors, car::vif gives GVIF.
+# Large values suggest possible multicollinearity.
+vif_results <- car::vif(heart_model)
+
+vif_results
+```
+
+---
+
+# Linearity check using splines
+
+ Compares the main logistic regression model with a spline-based model. The purpose is to check whether the assumption of linearity in the logit is reasonable for continuous predictors.
+
+```{r}
+library(splines)
+
+heart_model_spline <- glm(
+  heart_disease ~ ns(age, 3) + sex + chest_pain +
+    ns(resting_bp, 3) + ns(cholesterol, 3) + fasting_bs +
+    rest_ecg + ns(max_hr, 3) + exercise_angina +
+    ns(oldpeak, 3) + slope_st + ns(num_vessels, 3) + thal,
+  data = heart,
+  family = binomial(link = "logit")
+)
+
+AIC(heart_model, heart_model_spline)
+
+anova(heart_model, heart_model_spline, test = "Chisq")
+```
+
+---
+
+# Influential observations
+
+ This uses Cook's distance to identify observations that may have a strong influence on the logistic regression model. These observations are not automatically removed, but they should be checked and discussed.
+
+```{r}
+cooks_values <- cooks.distance(heart_model)
+
+plot(
+  cooks_values,
+  type = "h",
+  main = "Cook's distance for logistic regression model",
+  ylab = "Cook's distance",
+  xlab = "Observation"
+)
+
+abline(h = 4 / nrow(heart), col = "red", lty = 2)
+
+influential_cases <- which(cooks_values > 4 / nrow(heart))
+influential_cases
+
+heart[influential_cases, ]
+```
+
+```{r}
+
+# HEART: SENSITIVITY ANALYSIS EXCLUDING INFLUENTIAL CASES
+
+
+heart_no_influential <- heart[-influential_cases, ]
+
+heart_model_no_influential <- glm(
+  heart_formula,
+  data = heart_no_influential,
+  family = binomial(link = "logit")
+)
+
+heart_or_table_no_influential <- broom::tidy(heart_model_no_influential) %>%
+  mutate(
+    OR_no_influential = exp(estimate),
+    CI_lower_no_influential = exp(estimate - 1.96 * std.error),
+    CI_upper_no_influential = exp(estimate + 1.96 * std.error)
+  ) %>%
+  select(term, OR_no_influential, CI_lower_no_influential, CI_upper_no_influential)
+
+heart_or_sensitivity_comparison <- heart_or_table %>%
+  select(term, OR, CI_lower, CI_upper) %>%
+  left_join(heart_or_table_no_influential, by = "term") %>%
+  mutate(
+    across(where(is.numeric), ~ round(., 3))
+  )
+# Print sensitivity comparison table 
+
+heart_or_sensitivity_comparison
+
+
+```
+
+---
+
+# ROC curve and AUC
+
+ Calculates predicted probabilities from the logistic regression model and uses them to create a ROC curve. The AUC measures how well the model separates patients with heart disease from those without heart disease.
+
+```{r}
+heart$predicted_probability <- predict(
+  heart_model,
+  type = "response"
+)
+
+roc_heart <- pROC::roc(
+  response = heart$heart_disease,
+  predictor = heart$predicted_probability,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+
+auc_heart <- pROC::auc(roc_heart)
+auc_heart
+
+plot(
+  roc_heart,
+  main = paste("ROC curve for heart disease model; AUC =", round(auc_heart, 3))
+)
+
+png("Q1_Figure4_ROC_curve.png", width = 7, height = 5, units = "in", res = 300)
+plot(
+  roc_heart,
+  main = paste("ROC curve for heart disease model; AUC =", round(auc_heart, 3))
+)
+dev.off()
+
+
+```
+
+```{r}
+
+# HEART: SUBGROUP AUC BY SEX
+
+
+sex_auc_table <- heart %>%
+  group_by(sex) %>%
+  summarise(
+    n = n(),
+    n_disease = sum(heart_disease == 1),
+    n_no_disease = sum(heart_disease == 0),
+    auc = as.numeric(
+      pROC::roc(
+        response = heart_disease,
+        predictor = predicted_probability,
+        levels = c(0, 1),
+        direction = "<",
+        quiet = TRUE
+      )$auc
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(auc = round(auc, 3))
+
+# Print subgroup AUC table 
+
+sex_auc_table
+
+
+```
+
+
+---
+
+# Classification metrics function
+
+ Creates a function to calculate classification metrics at a chosen probability cut-off. It returns true positives, true negatives, false positives, false negatives, sensitivity, specificity, PPV, NPV, and accuracy.
+
+```{r}
+classification_metrics <- function(actual, probability, cutoff){
+
+  predicted <- ifelse(probability >= cutoff, 1, 0)
+
+  TP <- sum(actual == 1 & predicted == 1)
+  TN <- sum(actual == 0 & predicted == 0)
+  FP <- sum(actual == 0 & predicted == 1)
+  FN <- sum(actual == 1 & predicted == 0)
+
+  sensitivity <- TP / (TP + FN)
+  specificity <- TN / (TN + FP)
+  ppv <- TP / (TP + FP)
+  npv <- TN / (TN + FN)
+  accuracy <- (TP + TN) / length(actual)
+
+  output <- data.frame(
+    cutoff = cutoff,
+    TP = TP,
+    TN = TN,
+    FP = FP,
+    FN = FN,
+    sensitivity = round(sensitivity, 3),
+    specificity = round(specificity, 3),
+    PPV = round(ppv, 3),
+    NPV = round(npv, 3),
+    accuracy = round(accuracy, 3)
+  )
+
+  return(output)
+}
+```
+
+---
+
+# Classification metrics at two thresholds
+
+This  calculates model performance using two thresholds:
+
+- `0.5`: the standard threshold
+- `1/6`: a cost-based threshold that prioritises reducing false negatives
+
+This is important in a medical setting because missing a patient with heart disease may be more harmful than incorrectly flagging a healthy patient.
+
+```{r}
+metrics_050 <- classification_metrics(
+  actual = heart$heart_disease,
+  probability = heart$predicted_probability,
+  cutoff = 0.5
+)
+
+# Cost-sensitive threshold:
+# The Statlog/UCI heart disease task uses a higher cost for false negatives than false positives.
+# If false negatives are treated as five times more costly than false positives,
+# the decision threshold is FP_cost / (FP_cost + FN_cost) = 1 / (1 + 5) = 1/6.
+metrics_cost <- classification_metrics(
+  actual = heart$heart_disease,
+  probability = heart$predicted_probability,
+  cutoff = 1 / 6
+)
+
+heart_metrics <- bind_rows(metrics_050, metrics_cost)
+
+heart_metrics
+```
+
+---
+
+# Apparent Brier score
+
+ The apparent Brier score using the in-sample model predictions. This is useful as a descriptive measure, but it should not be treated as the main validated estimate because it is calculated on the same data used to fit the model.
+
+```{r}
+# Apparent Brier score: lower values indicate better probabilistic accuracy.
+# This is based on in-sample predictions, so the cross-validated Brier score
+# calculated later is more appropriate for reporting model validation.
+brier_apparent <- mean((heart$heart_disease - heart$predicted_probability)^2)
+
+brier_apparent
+```
+
+
+
+---
+
+# Confusion matrix using the cost-based threshold
+
+ Creates the confusion matrix using the cost-based threshold of `1/6`. This helps show the trade-off between false positives and false negatives.
+
+```{r}
+# Confusion matrix using cost-based threshold
+heart$predicted_class_cost <- ifelse(heart$predicted_probability >= 1/6, 1, 0)
+
+table(
+  Actual = heart$heart_disease,
+  Predicted = heart$predicted_class_cost
+)
+```
+
+---
+
+# Calibration plot
+
+ Groups predicted probabilities into ten groups and compares the mean predicted probability with the observed disease rate. A well-calibrated model should have points close to the dashed diagonal line.
+
+```{r}
+calibration_data <- heart %>%
+  mutate(prob_group = ntile(predicted_probability, 10)) %>%
+  group_by(prob_group) %>%
+  summarise(
+    mean_predicted_probability = mean(predicted_probability),
+    observed_disease_rate = mean(heart_disease),
+    n = n()
+  )
+
+calibration_data
+
+fig3 <- ggplot(
+  calibration_data,
+  aes(x = mean_predicted_probability, y = observed_disease_rate)
+) +
+  geom_point(size = 2) +
+  geom_line() +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  labs(
+    title = "Calibration plot for heart disease logistic regression model",
+    x = "Mean predicted probability",
+    y = "Observed proportion with heart disease"
+  ) +
+  theme_bw()
+
+fig3
+
+
+```
+
+---
+
+
+---
+
+# 10-fold cross-validation
+
+ Carries out 10-fold cross-validation. Cross-validation gives a more realistic estimate of model performance than evaluating the model only on the same data used to fit it.
+
+```{r}
+set.seed(123)
+
+heart_cv <- heart[sample(nrow(heart)), ]
+
+folds <- cut(
+  seq(1, nrow(heart_cv)),
+  breaks = 10,
+  labels = FALSE
+)
+
+cv_pred <- rep(NA, nrow(heart_cv))
+cv_auc <- rep(NA, 10)
+
+for(i in 1:10){
+
+  test_index <- which(folds == i)
+
+  cv_model <- glm(
+    heart_formula,
+    data = heart_cv[-test_index, ],
+    family = binomial(link = "logit")
+  )
+
+  cv_pred[test_index] <- predict(
+    cv_model,
+    newdata = heart_cv[test_index, ],
+    type = "response"
+  )
+
+  if(length(unique(heart_cv$heart_disease[test_index])) == 2){
+    cv_auc[i] <- as.numeric(
+      pROC::roc(
+        response = heart_cv$heart_disease[test_index],
+        predictor = cv_pred[test_index],
+        levels = c(0, 1),
+        direction = "<",
+        quiet = TRUE
+      )$auc
+    )
+  }
+}
+
+cv_auc
+summary(cv_auc)
+mean(cv_auc, na.rm = TRUE)
+
+roc_cv <- pROC::roc(
+  response = heart_cv$heart_disease,
+  predictor = cv_pred,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+
+auc_cv <- pROC::auc(roc_cv)
+auc_cv
+
+plot(
+  roc_cv,
+  main = paste("10-fold cross-validated ROC; AUC =", round(auc_cv, 3))
+)
+
+png("Q1_Figure4_CV_ROC_curve.png", width = 7, height = 5, units = "in", res = 300)
+plot(
+  roc_cv,
+  main = paste("10-fold cross-validated ROC; AUC =", round(auc_cv, 3))
+)
+dev.off()
+
+# Cross-validated Brier score and calibration slope/intercept
+# These are more appropriate validation estimates than the apparent values
+# because they use out-of-fold predictions.
+brier_cv <- mean((heart_cv$heart_disease - cv_pred)^2)
+
+brier_results <- data.frame(
+  metric = c("Apparent Brier score", "Cross-validated Brier score"),
+  value = round(c(brier_apparent, brier_cv), 4)
+)
+
+brier_results
+
+# Clamp probabilities away from 0 and 1 before logit transformation
+# to avoid infinite values from qlogis(0) or qlogis(1).
+heart_cv$cv_logit <- qlogis(
+  pmin(pmax(cv_pred, 1e-6), 1 - 1e-6)
+)
+
+calibration_model_cv <- glm(
+  heart_disease ~ cv_logit,
+  data = heart_cv,
+  family = binomial(link = "logit")
+)
+
+summary(calibration_model_cv)
+
+cv_calibration_table <- broom::tidy(calibration_model_cv) %>%
+  mutate(across(where(is.numeric), ~ round(., 4)))
+
+cv_calibration_table
+
+
+```
+
+---
+
+# Bootstrap optimism-corrected validation
+
+This  performs bootstrap internal validation of the logistic regression model. It estimates optimism-corrected discrimination and calibration using base R and pROC, so no additional validation package is required.
+
+```{r}
+set.seed(123)
+
+# Bootstrap optimism-corrected validation without extra packages.
+# This estimates optimism in AUC and calibration slope by repeatedly fitting
+# the model in bootstrap samples and testing it on the original data.
+
+B <- 200
+
+apparent_auc <- as.numeric(auc_heart)
+apparent_calibration_slope <- 1
+
+bootstrap_results <- data.frame(
+  replicate = integer(),
+  auc_bootstrap = numeric(),
+  auc_test_original = numeric(),
+  optimism_auc = numeric(),
+  calibration_slope_bootstrap = numeric(),
+  calibration_slope_test_original = numeric(),
+  optimism_calibration_slope = numeric()
+)
+
+for(b in 1:B){
+
+  boot_index <- sample(seq_len(nrow(heart)), replace = TRUE)
+  boot_data <- heart[boot_index, ]
+
+  # Keep original factor levels after resampling.
+  # Some bootstrap samples may miss a rare category, such as rest_ecg level 1.
+  # Those samples cannot safely predict back to the full original dataset, so they are skipped.
+  boot_data <- boot_data %>%
+    mutate(
+      across(
+        where(is.factor),
+        ~ factor(.x, levels = levels(heart[[cur_column()]]))
+      )
+    )
+
+  factor_predictors <- c(
+    "sex", "chest_pain", "fasting_bs", "rest_ecg",
+    "exercise_angina", "slope_st", "thal"
+  )
+
+  missing_factor_level <- any(
+    vapply(
+      factor_predictors,
+      function(v){
+        any(table(boot_data[[v]]) == 0)
+      },
+      logical(1)
+    )
+  )
+
+  # Skip rare samples where only one outcome class appears or where a predictor
+  # factor level is absent from the bootstrap sample.
+  if(length(unique(boot_data$heart_disease)) < 2 || missing_factor_level) next
+
+  boot_model <- tryCatch(
+    glm(
+      heart_formula,
+      data = boot_data,
+      family = binomial(link = "logit")
+    ),
+    error = function(e) NULL
+  )
+
+  if(is.null(boot_model)) next
+
+  boot_data$boot_pred <- predict(boot_model, newdata = boot_data, type = "response")
+  heart$boot_pred_original <- predict(boot_model, newdata = heart, type = "response")
+
+  auc_boot <- tryCatch(
+    as.numeric(
+      pROC::roc(
+        response = boot_data$heart_disease,
+        predictor = boot_data$boot_pred,
+        levels = c(0, 1),
+        direction = "<",
+        quiet = TRUE
+      )$auc
+    ),
+    error = function(e) NA_real_
+  )
+
+  auc_test <- tryCatch(
+    as.numeric(
+      pROC::roc(
+        response = heart$heart_disease,
+        predictor = heart$boot_pred_original,
+        levels = c(0, 1),
+        direction = "<",
+        quiet = TRUE
+      )$auc
+    ),
+    error = function(e) NA_real_
+  )
+
+  boot_data$boot_logit <- qlogis(pmin(pmax(boot_data$boot_pred, 1e-6), 1 - 1e-6))
+  heart$boot_logit_original <- qlogis(pmin(pmax(heart$boot_pred_original, 1e-6), 1 - 1e-6))
+
+  cal_boot <- tryCatch(
+    glm(heart_disease ~ boot_logit, data = boot_data, family = binomial(link = "logit")),
+    error = function(e) NULL
+  )
+
+  cal_test <- tryCatch(
+    glm(heart_disease ~ boot_logit_original, data = heart, family = binomial(link = "logit")),
+    error = function(e) NULL
+  )
+
+  slope_boot <- if(!is.null(cal_boot)) coef(cal_boot)[2] else NA_real_
+  slope_test <- if(!is.null(cal_test)) coef(cal_test)[2] else NA_real_
+
+  bootstrap_results <- bind_rows(
+    bootstrap_results,
+    data.frame(
+      replicate = b,
+      auc_bootstrap = auc_boot,
+      auc_test_original = auc_test,
+      optimism_auc = auc_boot - auc_test,
+      calibration_slope_bootstrap = slope_boot,
+      calibration_slope_test_original = slope_test,
+      optimism_calibration_slope = slope_boot - slope_test
+    )
+  )
+}
+
+n_successful_bootstrap_replicates <- nrow(bootstrap_results)
+n_successful_bootstrap_replicates
+
+if(n_successful_bootstrap_replicates < 50){
+  warning("Fewer than 50 successful bootstrap replicates were available. Interpret bootstrap validation cautiously.")
+}
+
+mean_optimism_auc <- mean(bootstrap_results$optimism_auc, na.rm = TRUE)
+mean_optimism_slope <- mean(bootstrap_results$optimism_calibration_slope, na.rm = TRUE)
+
+bootstrap_validation_summary <- data.frame(
+  metric = c(
+    "Apparent AUC",
+    "Mean bootstrap optimism in AUC",
+    "Optimism-corrected AUC",
+    "Apparent calibration slope",
+    "Mean bootstrap optimism in calibration slope",
+    "Optimism-corrected calibration slope"
+  ),
+  value = c(
+    apparent_auc,
+    mean_optimism_auc,
+    apparent_auc - mean_optimism_auc,
+    apparent_calibration_slope,
+    mean_optimism_slope,
+    apparent_calibration_slope - mean_optimism_slope
+  )
+) %>%
+  mutate(value = round(value, 4))
+
+bootstrap_validation_summary
+
+
+```
+
+---
+
+# Decision curve analysis
+
+This  performs decision curve analysis manually to assess clinical utility without requiring an additional package.
+
+```{r}
+# Manual decision curve analysis without extra packages.
+# Net benefit = TP/n - FP/n * threshold/(1-threshold)
+
+dca_thresholds <- seq(0.01, 0.60, by = 0.01)
+n_patients <- nrow(heart)
+event_rate <- mean(heart$heart_disease)
+
+dca_model <- purrr::map_dfr(
+  dca_thresholds,
+  function(threshold){
+    predicted_positive <- heart$predicted_probability >= threshold
+
+    TP <- sum(heart$heart_disease == 1 & predicted_positive)
+    FP <- sum(heart$heart_disease == 0 & predicted_positive)
+
+    data.frame(
+      threshold = threshold,
+      strategy = "Model",
+      net_benefit = (TP / n_patients) - (FP / n_patients) * (threshold / (1 - threshold))
+    )
+  }
+)
+
+dca_all <- data.frame(
+  threshold = dca_thresholds,
+  strategy = "Treat all",
+  net_benefit = event_rate - (1 - event_rate) * (dca_thresholds / (1 - dca_thresholds))
+)
+
+dca_none <- data.frame(
+  threshold = dca_thresholds,
+  strategy = "Treat none",
+  net_benefit = 0
+)
+
+heart_dca <- bind_rows(dca_model, dca_all, dca_none)
+
+heart_dca
+
+model_positive_range <- heart_dca %>%
+  filter(strategy == "Model", net_benefit > 0) %>%
+  summarise(
+    lower_threshold = min(threshold),
+    upper_threshold = max(threshold)
+  )
+
+model_positive_range
+
+write.csv(
+  heart_dca,
+  "Q1_heart_decision_curve_analysis.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  model_positive_range,
+  "Q1_heart_dca_positive_net_benefit_range.csv",
+  row.names = FALSE
+)
+
+fig_dca <- ggplot(
+  heart_dca,
+  aes(x = threshold, y = net_benefit, linetype = strategy)
+) +
+  geom_line(linewidth = 0.8) +
+  labs(
+    title = "Decision curve analysis for heart disease prediction model",
+    x = "Threshold probability",
+    y = "Net benefit",
+    linetype = "Strategy"
+  ) +
+  theme_bw()
+
+fig_dca
+
+
+```
+
+---
+
+# LASSO logistic regression sensitivity analysis
+
+ Fits a LASSO logistic regression model. LASSO is useful because it can shrink weak predictors toward zero and help identify a simpler set of predictors.
+
+```{r}
+# Create model matrix for glmnet
+x_heart <- model.matrix(heart_formula, data = heart)[, -1]
+y_heart <- heart$heart_disease
+
+set.seed(123)
+
+cv_lasso <- cv.glmnet(
+  x = x_heart,
+  y = y_heart,
+  family = "binomial",
+  alpha = 1,
+  type.measure = "auc",
+  nfolds = 10
+)
+
+plot(cv_lasso)
+
+cv_lasso$lambda.min
+cv_lasso$lambda.1se
+```
+
+---
+
+# LASSO selected predictors
+
+ Extracts the non-zero LASSO coefficients using `lambda.1se`. This gives a simpler and more conservative model than using `lambda.min`.
+
+```{r}
+# Use lambda.1se for a simpler, more conservative model
+lasso_coef <- coef(cv_lasso, s = "lambda.1se")
+
+lasso_selected <- as.matrix(lasso_coef)
+lasso_selected <- lasso_selected[lasso_selected[, 1] != 0, , drop = FALSE]
+
+lasso_selected
+```
+
+---
+
+
+
+---
+
+# LASSO predicted probabilities and ROC curve
+
+ Generates predicted probabilities from the LASSO model and calculates the LASSO ROC curve and AUC.
+
+```{r}
+# LASSO predicted probabilities
+heart$lasso_probability <- as.numeric(
+  predict(
+    cv_lasso,
+    newx = x_heart,
+    s = "lambda.1se",
+    type = "response"
+  )
+)
+
+roc_lasso <- pROC::roc(
+  response = heart$heart_disease,
+  predictor = heart$lasso_probability,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+
+auc_lasso <- pROC::auc(roc_lasso)
+auc_lasso
+
+plot(
+  roc_lasso,
+  main = paste("LASSO ROC curve; AUC =", round(auc_lasso, 3))
+)
+```
+
+---
+
+# LASSO classification metrics
+
+This  calculates classification metrics for the LASSO model at both the standard 0.5 threshold and the cost-sensitive 1/6 threshold. This is important because the 1/6 threshold can greatly increase sensitivity but may also sharply reduce specificity.
+
+```{r}
+lasso_metrics_050 <- classification_metrics(
+  actual = heart$heart_disease,
+  probability = heart$lasso_probability,
+  cutoff = 0.5
+)
+
+lasso_metrics_cost <- classification_metrics(
+  actual = heart$heart_disease,
+  probability = heart$lasso_probability,
+  cutoff = 1/6
+)
+
+lasso_metrics <- bind_rows(lasso_metrics_050, lasso_metrics_cost)
+
+lasso_metrics
+
+
+```
+
+---
+
+# Notes for interpretation
+
+The main logistic regression model provides interpretable adjusted odds ratios for each predictor. The ROC/AUC result shows the model's discrimination, while the calibration plot checks whether predicted risks agree with observed risks.
+
+The cost-based threshold increases sensitivity and reduces false negatives, which is important in a medical context where failing to identify a patient with heart disease may be harmful. However, this comes at the cost of more false positives.
+
+The cross-validation results provide a less optimistic estimate of model performance than the apparent AUC. The LASSO model acts as a sensitivity analysis by checking whether a simpler predictor set gives similar discrimination.
+
+
+---
+
+# Question 2: Nurses Multilevel Model
+
+The nurses dataset investigates a stress-reduction intervention. Stress is scored from 1 to 7, where higher values mean higher stress. The assignment guide states that stress should be treated as a continuous outcome.
+
+The data are clustered because nurses are grouped within wards and hospitals. Therefore, a multilevel model is appropriate because it allows the analysis to account for similarities between nurses working in the same ward or hospital.
+
+---
+
+# Load and prepare nurses data
+
+This  loads the nurses dataset, checks the structure, and converts identifiers and categorical predictors into factors. The experience variable is also centred around its mean so that the model intercept is easier to interpret.
+
+```{r}
+
+# QUESTION 2: NURSES MULTILEVEL MODEL
+
+
+# Load nurses data
+nurses <- read.csv("Nurses.txt", header = TRUE)
+
+# Check structure
+str(nurses)
+summary(nurses)
+dim(nurses)
+
+# Convert identifiers to factors
+nurses$hospital <- factor(nurses$hospital)
+nurses$wardid <- factor(nurses$wardid)
+nurses$nurse <- factor(nurses$nurse)
+
+# Convert categorical predictors to labelled factors
+nurses$gender <- factor(
+  nurses$gender,
+  levels = c(0, 1),
+  labels = c("Male", "Female")
+)
+
+nurses$wardtype <- factor(
+  nurses$wardtype,
+  levels = c(0, 1),
+  labels = c("General care", "Special care")
+)
+
+nurses$hospsize <- factor(
+  nurses$hospsize,
+  levels = c(0, 1, 2),
+  labels = c("Small", "Medium", "Large")
+)
+
+nurses$expcon <- factor(
+  nurses$expcon,
+  levels = c(0, 1),
+  labels = c("Control", "Experimental")
+)
+
+# Numeric intervention variable for random slope model
+nurses$expcon_num <- ifelse(nurses$expcon == "Experimental", 1, 0)
+
+# Centre experience around the mean
+nurses$experien_c <- scale(
+  nurses$experien,
+  center = TRUE,
+  scale = FALSE
+)[, 1]
+
+str(nurses)
+```
+
+---
+
+# Overall descriptive statistics
+
+ Summarises the whole nurses dataset. It reports the number of nurses, hospitals and wards, as well as the average stress score and average years of experience.
+
+```{r}
+
+# NURSES: OVERALL DESCRIPTIVE STATISTICS
+
+
+nurses_overall_summary <- nurses %>%
+  summarise(
+    n_nurses = n(),
+    n_hospitals = n_distinct(hospital),
+    n_wards = n_distinct(wardid),
+    mean_stress = round(mean(stress), 2),
+    sd_stress = round(sd(stress), 2),
+    median_stress = median(stress),
+    min_stress = min(stress),
+    max_stress = max(stress),
+    mean_experience = round(mean(experien), 2),
+    sd_experience = round(sd(experien), 2)
+  )
+
+nurses_overall_summary
+```
+
+---
+
+
+
+---
+
+# Categorical summaries
+
+This  summarises the main categorical variables: gender, ward type, hospital size and intervention group. It shows both counts and percentages.
+
+```{r}
+
+# NURSES: CATEGORICAL DESCRIPTIVE STATISTICS
+
+
+nurses_gender_summary <- nurses %>%
+  count(gender) %>%
+  mutate(percent = round(100 * n / sum(n), 1))
+
+nurses_wardtype_summary <- nurses %>%
+  count(wardtype) %>%
+  mutate(percent = round(100 * n / sum(n), 1))
+
+nurses_hospsize_summary <- nurses %>%
+  count(hospsize) %>%
+  mutate(percent = round(100 * n / sum(n), 1))
+
+nurses_expcon_summary <- nurses %>%
+  count(expcon) %>%
+  mutate(percent = round(100 * n / sum(n), 1))
+
+nurses_gender_summary
+nurses_wardtype_summary
+nurses_hospsize_summary
+nurses_expcon_summary
+```
+
+---
+
+# Stress by key predictors
+
+ Compares stress scores across important groups. It examines whether stress differs by intervention group, ward type and hospital size.
+
+```{r}
+
+# NURSES: STRESS BY KEY GROUPS
+
+
+stress_by_intervention <- nurses %>%
+  group_by(expcon) %>%
+  summarise(
+    n = n(),
+    mean_stress = round(mean(stress), 2),
+    sd_stress = round(sd(stress), 2),
+    median_stress = median(stress),
+    min_stress = min(stress),
+    max_stress = max(stress)
+  )
+
+stress_by_wardtype <- nurses %>%
+  group_by(wardtype) %>%
+  summarise(
+    n = n(),
+    mean_stress = round(mean(stress), 2),
+    sd_stress = round(sd(stress), 2)
+  )
+
+stress_by_hospsize <- nurses %>%
+  group_by(hospsize) %>%
+  summarise(
+    n = n(),
+    mean_stress = round(mean(stress), 2),
+    sd_stress = round(sd(stress), 2)
+  )
+
+stress_by_intervention
+stress_by_wardtype
+stress_by_hospsize
+
+
+```
+
+---
+
+
+---
+
+# Figure 4: Stress by intervention and ward type
+
+This  compares stress scores between the control and experimental groups, with ward type shown using different fill groups.
+
+```{r}
+
+fig4 <- ggplot(
+  nurses,
+  aes(x = expcon, y = stress, fill = wardtype)
+) +
+  geom_boxplot(
+    position = position_dodge(width = 0.8),
+    alpha = 0.8
+  ) +
+  labs(
+    title = "Nurse stress scores by intervention group and ward type",
+    x = "Intervention group",
+    y = "Stress score",
+    fill = "Ward type"
+  ) +
+  theme_bw() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 0)
+  )
+
+fig4
+
+
+```
+
+---
+
+
+
+---
+
+# Ward-level mean stress plot
+
+ Aggregates the data to ward level and calculates the mean stress score for each ward. This is useful because the data are clustered within wards.
+
+```{r}
+
+# NURSES: FIGURE 2 - WARD LEVEL MEAN STRESS
+
+
+ward_summary <- nurses %>%
+  group_by(hospital, wardid, expcon, wardtype, hospsize) %>%
+  summarise(
+    ward_mean_stress = mean(stress),
+    n_nurses = n(),
+    .groups = "drop"
+  )
+
+ward_summary
+```
+
+---
+
+# Figure 5: Ward-level mean stress
+
+ Shows ward-level mean stress by intervention group. This helps visualise differences at the cluster level rather than only at the individual nurse level.
+
+```{r}
+fig5 <- ggplot(
+  ward_summary,
+  aes(x = expcon, y = ward_mean_stress, fill = wardtype)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Ward-level mean stress by intervention group",
+    x = "Intervention group",
+    y = "Ward mean stress score",
+    fill = "Ward type"
+  ) +
+  theme_bw()
+
+fig5
+
+
+```
+
+---
+
+
+
+---
+
+# Null multilevel model
+
+The null model includes only random intercepts for hospital and ward within hospital. This investigates whether stress scores are clustered by hospital and ward before adding explanatory predictors.
+
+```{r}
+
+# NURSES: NULL MULTILEVEL MODEL
+
+
+# Random intercept for hospital and ward within hospital
+m0_reml <- lmer(
+  stress ~ 1 + (1 | hospital / wardid),
+  data = nurses,
+  REML = TRUE
+)
+
+summary(m0_reml)
+
+# Variance components
+VarCorr(m0_reml)
+
+# ICC
+performance::icc(m0_reml)
+```
+
+---
+
+# Null model variance components
+
+This  extracts the variance components from the null model and calculates the proportion of total variance at each level.
+
+```{r}
+# Extract variance components into a table
+variance_components <- as.data.frame(VarCorr(m0_reml)) %>%
+  select(grp, vcov, sdcor) %>%
+  mutate(
+    proportion_of_total_variance = round(vcov / sum(vcov), 3)
+  )
+
+variance_components
+```
+
+---
+
+
+
+
+
+---
+
+# Model building
+
+ Fits the multilevel models step by step. Maximum likelihood estimation is used because the models are being compared using likelihood ratio tests and AIC.
+
+```{r}
+
+# NURSES: MODEL BUILDING
+
+# Null model using ML for comparison
+m0_ml <- lmer(
+  stress ~ 1 + (1 | hospital / wardid),
+  data = nurses,
+  REML = FALSE
+)
+
+# Model 1: individual-level predictors
+m1 <- lmer(
+  stress ~ gender + experien_c + (1 | hospital / wardid),
+  data = nurses,
+  REML = FALSE
+)
+
+# Model 2: add ward-level predictors
+m2 <- lmer(
+  stress ~ gender + experien_c + expcon + wardtype +
+    (1 | hospital / wardid),
+  data = nurses,
+  REML = FALSE
+)
+
+# Model 3: add hospital-level predictor
+m3 <- lmer(
+  stress ~ gender + experien_c + expcon + wardtype + hospsize +
+    (1 | hospital / wardid),
+  data = nurses,
+  REML = FALSE
+)
+
+# Model 4: clinically sensible interaction
+# Does the intervention effect differ between general and special care wards?
+m4 <- lmer(
+  stress ~ gender + experien_c + expcon * wardtype + hospsize +
+    (1 | hospital / wardid),
+  data = nurses,
+  REML = FALSE
+)
+
+# Model 5: second interaction
+# Does the intervention effect differ depending on experience?
+m5 <- lmer(
+  stress ~ gender + experien_c * expcon + expcon * wardtype + hospsize +
+    (1 | hospital / wardid),
+  data = nurses,
+  REML = FALSE
+)
+
+# Compare models
+anova(m0_ml, m1, m2, m3, m4, m5)
+
+model_comparison <- AIC(m0_ml, m1, m2, m3, m4, m5)
+
+model_comparison
+```
+
+---
+
+
+
+---
+
+# Random slope model for intervention
+
+The fixed-effect interaction models are compared first. If interactions do not improve model fit, the random-slope model is tested on top of the best fixed-effect random-intercept model. Here, the random slope asks whether the intervention effect varies across hospitals.
+
+```{r}
+
+# NURSES: RANDOM SLOPE MODEL
+
+
+# Best fixed-effect random-intercept candidate after model comparison.
+# This is m3 because it includes individual-, ward- and hospital-level predictors
+# but excludes interaction terms unless model comparison supports them.
+best_fixed_random_intercept_model <- m3
+
+# Random slope for intervention by hospital, fitted on top of m3 fixed effects.
+# This asks whether the intervention effect varies between hospitals.
+m_random_slope <- lmer(
+  stress ~ gender + experien_c + expcon + wardtype + hospsize +
+    (1 + expcon_num | hospital) +
+    (1 | hospital:wardid),
+  data = nurses,
+  REML = FALSE,
+  control = lmerControl(optimizer = "bobyqa")
+)
+
+summary(m_random_slope)
+
+# Check if model is singular
+random_slope_singular <- isSingular(m_random_slope)
+random_slope_singular
+
+# Compare random-intercept model with random-slope model
+anova(best_fixed_random_intercept_model, m_random_slope)
+
+AIC(best_fixed_random_intercept_model, m_random_slope)
+```
+
+---
+
+# Simpler random slope model only if singular
+
+If the correlated random-slope model is singular, this simpler version separates the hospital random intercept and intervention random slope. The code is gated so it only runs when needed.
+
+```{r}
+
+# NURSES: SIMPLER RANDOM SLOPE MODEL IF SINGULAR
+
+
+if(random_slope_singular){
+  m_random_slope_uncorr <- lmer(
+    stress ~ gender + experien_c + expcon + wardtype + hospsize +
+      (1 | hospital) +
+      (0 + expcon_num | hospital) +
+      (1 | hospital:wardid),
+    data = nurses,
+    REML = FALSE,
+    control = lmerControl(optimizer = "bobyqa")
+  )
+  
+  print(summary(m_random_slope_uncorr))
+  print(isSingular(m_random_slope_uncorr))
+  print(anova(best_fixed_random_intercept_model, m_random_slope_uncorr))
+  print(AIC(best_fixed_random_intercept_model, m_random_slope_uncorr))
+} else {
+  message("The correlated random-slope model is not singular, so the simpler fallback model is not needed.")
+}
+```
+
+---
+
+# Choose final model
+
+The final model is selected from the actual model comparison results. The interaction terms are not retained unless they improve fit. The random-slope model is retained only if it improves fit and is not singular.
+
+```{r}
+
+# NURSES: FINAL MODEL
+
+# Select final ML model using model fit and singularity check
+if(!random_slope_singular && AIC(m_random_slope) < AIC(best_fixed_random_intercept_model)){
+  final_nurse_model_ml <- m_random_slope
+  final_model_choice <- "Random-slope model: intervention effect varies by hospital"
+} else {
+  final_nurse_model_ml <- best_fixed_random_intercept_model
+  final_model_choice <- "Random-intercept model: m3"
+}
+
+final_model_choice
+
+# Refit final model with REML = TRUE for final estimates
+final_nurse_model <- lmer(
+  formula(final_nurse_model_ml),
+  data = nurses,
+  REML = TRUE,
+  control = lmerControl(optimizer = "bobyqa")
+)
+
+summary(final_nurse_model)
+```
+
+---
+
+# Final model fixed effects table
+
+This  extracts the final model fixed-effect estimates, confidence intervals and p-values. These are the main results for interpreting the effects of intervention, ward type, hospital size and nurse-level variables.
+
+```{r}
+
+# NURSES: FINAL MODEL ESTIMATES
+
+nurse_fixed_effects <- broom.mixed::tidy(
+  final_nurse_model,
+  effects = "fixed",
+  conf.int = TRUE
+) %>%
+  mutate(
+    estimate = round(estimate, 3),
+    std.error = round(std.error, 3),
+    statistic = round(statistic, 3),
+    conf.low = round(conf.low, 3),
+    conf.high = round(conf.high, 3),
+    p.value = round(p.value, 4)
+  )
+
+nurse_fixed_effects
+```
+
+---
+
+
+
+---
+
+# Final model random effects
+
+ Extracts the random effects and variance components from the final model. These show how much variation remains between hospitals and wards after adjustment for predictors.
+
+```{r}
+# Random effects / variance components
+nurse_random_effects <- as.data.frame(VarCorr(final_nurse_model))
+
+nurse_random_effects
+
+# Median absolute difference in baseline stress between two randomly chosen hospitals
+# for a continuous outcome. This translates hospital-level variance into stress points.
+hospital_intercept_variance <- nurse_random_effects %>%
+  filter(grp == "hospital", var1 == "(Intercept)", is.na(var2)) %>%
+  pull(vcov)
+
+median_hospital_difference <- sqrt(2 * hospital_intercept_variance) * 0.6745
+
+median_hospital_difference
+
+median_hospital_difference_table <- data.frame(
+  quantity = "Median absolute difference in baseline stress between two randomly chosen hospitals",
+  hospital_intercept_variance = round(hospital_intercept_variance, 3),
+  median_difference_stress_points = round(median_hospital_difference, 3)
+)
+
+median_hospital_difference_table
+
+
+```
+
+---
+
+
+
+
+---
+
+# Model diagnostics
+
+This  checks whether the final multilevel model is reasonable. It includes residuals vs fitted values, a Q-Q plot, a residual histogram and the `performance::check_model()` diagnostic summary. The residuals-vs-fitted plot may show diagonal banding because stress is recorded as an integer score from 1 to 7. This should be acknowledged in the written report when justifying the treatment of stress as continuous.
+
+```{r}
+
+# NURSES: MODEL DIAGNOSTICS
+
+
+# Residuals vs fitted values
+plot(
+  fitted(final_nurse_model),
+  resid(final_nurse_model),
+  xlab = "Fitted values",
+  ylab = "Residuals",
+  main = "Residuals vs fitted values"
+)
+
+abline(h = 0, col = "red", lty = 2)
+
+# Normal Q-Q plot of residuals
+qqnorm(
+  resid(final_nurse_model),
+  main = "Normal Q-Q plot of residuals"
+)
+
+qqline(
+  resid(final_nurse_model),
+  col = "red"
+)
+
+# Histogram of residuals
+hist(
+  resid(final_nurse_model),
+  main = "Histogram of residuals",
+  xlab = "Residuals"
+)
+
+
+# Explicit numerical diagnostic summaries for the final multilevel model
+
+nurse_residual_diagnostics <- data.frame(
+  mean_residual = mean(resid(final_nurse_model)),
+  sd_residual = sd(resid(final_nurse_model)),
+  min_residual = min(resid(final_nurse_model)),
+  max_residual = max(resid(final_nurse_model))
+)
+
+nurse_residual_diagnostics
+
+# Normality check of residuals
+shapiro_sample <- sample(
+  resid(final_nurse_model),
+  size = min(500, length(resid(final_nurse_model)))
+)
+
+shapiro.test(shapiro_sample)
+
+# Check collinearity for the final model
+performance::check_collinearity(final_nurse_model)
+```
+
+---
+
+
+
+---
+
+# Random effects plot
+
+ Creates a dotplot of the random effects from the final model. This helps show how hospitals and wards vary around the average stress score.
+
+```{r}
+hospital_ranef <- ranef(final_nurse_model, condVar = TRUE)$hospital
+hospital_postvar <- attr(ranef(final_nurse_model, condVar = TRUE)$hospital, "postVar")
+
+hospital_random_effects_long <- purrr::map_dfr(
+  seq_len(dim(hospital_postvar)[3]),
+  function(i){
+    data.frame(
+      hospital = rownames(hospital_ranef)[i],
+      random_effect = colnames(hospital_ranef),
+      estimate = as.numeric(hospital_ranef[i, ]),
+      se = sqrt(diag(hospital_postvar[, , i]))
+    )
+  }
+) %>%
+  mutate(
+    conf.low = estimate - 1.96 * se,
+    conf.high = estimate + 1.96 * se,
+    random_effect = dplyr::case_when(
+      random_effect == "(Intercept)" ~ "Hospital baseline stress",
+      random_effect == "expcon_num" ~ "Hospital intervention effect",
+      TRUE ~ random_effect
+    )
+  )
+
+slope_order <- hospital_random_effects_long %>%
+  filter(random_effect == "Hospital intervention effect") %>%
+  arrange(estimate) %>%
+  pull(hospital)
+
+hospital_random_effects_long <- hospital_random_effects_long %>%
+  mutate(hospital = factor(hospital, levels = slope_order))
+
+fig_random_hospital <- ggplot(
+  hospital_random_effects_long,
+  aes(x = hospital, y = estimate)
+) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(ymin = conf.low, ymax = conf.high)) +
+  coord_flip() +
+  facet_wrap(~ random_effect, scales = "free_x") +
+  labs(
+    title = "Hospital-level random effects from final multilevel model",
+    x = "Hospital ordered by intervention effect",
+    y = "Random-effect estimate with approximate 95% CI"
+  ) +
+  theme_bw()
+
+fig_random_hospital
+
+ggsave(
+  "Q2_Figure7_hospital_random_effects_caterpillar.png",
+  fig_random_hospital,
+  width = 9,
+  height = 7,
+  dpi = 300
+)
+
+hospital_random_effects_long %>%
+  arrange(random_effect, estimate)
+```
+
+---
+
+# Predicted mean stress by group
+
+This  creates a new dataset of clinically meaningful combinations of intervention group, ward type and hospital size. Predictions are made using fixed effects only, meaning they represent average expected stress rather than hospital-specific predictions.
+
+```{r}
+
+# NURSES: PREDICTED MEAN STRESS BY GROUP
+
+
+# Create new data for predicted means
+new_nurse_data <- expand.grid(
+  gender = "Female",
+  experien_c = 0,
+  expcon = levels(nurses$expcon),
+  wardtype = levels(nurses$wardtype),
+  hospsize = levels(nurses$hospsize)
+)
+
+# Include numeric intervention variable because it appears in the random-slope term
+new_nurse_data$expcon_num <- ifelse(new_nurse_data$expcon == "Experimental", 1, 0)
+
+# Predicted fixed-effect mean stress
+new_nurse_data$predicted_stress <- predict(
+  final_nurse_model,
+  newdata = new_nurse_data,
+  re.form = NA
+)
+
+new_nurse_data
+```
+
+---
+
+---
+
+# Figure 6: Predicted mean stress
+
+This figure displays the predicted mean stress scores by intervention group, ward type and hospital size. It is useful for explaining the final model in practical terms.
+
+```{r}
+fig6 <- ggplot(
+  new_nurse_data,
+  aes(x = expcon, y = predicted_stress, group = wardtype)
+) +
+  geom_point(size = 3) +
+  geom_line() +
+  facet_wrap(~ hospsize) +
+  labs(
+    title = "Predicted mean stress by intervention, ward type and hospital size",
+    x = "Intervention group",
+    y = "Predicted stress score"
+  ) +
+  theme_bw()
+
+fig6
+
+
+```
+
+---
+
+
+
+---
+
+# Question 2 interpretation notes
+
+The multilevel modelling approach accounts for the clustering of nurses within wards and hospitals. The null model checks whether this clustering matters, while the later models test whether nurse-level, ward-level and hospital-level predictors explain variation in stress.
+
+The final model should be chosen after comparing AIC values, likelihood ratio tests and model stability. A simpler model is usually preferred unless a more complex model gives a clear improvement and remains interpretable.
+
+The predicted mean stress table and plot are especially useful for the report because they translate the model estimates into expected stress scores for different groups.
+
+
+
+---
+
+# Reproducibility information
+
+This final  records the R version, operating system and package versions used to run the analysis.
+
+```{r}
+sessionInfo()
+```
